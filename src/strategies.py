@@ -5,7 +5,9 @@
   entropy_sum  — сума ентропій: враховує, скільки на зображенні невпевнених людей;
   coreset      — різноманітність: k-center greedy на ембедингах YOLO (Sener & Savarese, 2018);
   hybrid       — top-(factor·k) за entropy_sum, з них k-center (невизначеність + різноманітність);
-  tta          — нестабільність прогнозу при горизонтальному відбитті (комітет із двох «думок»).
+  tta          — нестабільність прогнозу при горизонтальному відбитті (комітет із двох «думок»);
+  badge        — наближення BADGE (Ash et al., 2020) для детектора: ембединг YOLO, помножений на суму
+                 ентропій (норма «градієнта» ∝ невизначеності), і k-means++ — невизначеність + різноманітність.
 
 Кожен відбір супроводжується заміром часу, піку RAM і VRAM (ResourceMonitor).
 """
@@ -22,7 +24,7 @@ import numpy as np
 from agreement import greedy_match
 from exp_q1_audit import uncertainty_scores
 
-STRATEGIES = ("random", "uncertainty", "entropy_sum", "coreset", "hybrid", "tta")
+STRATEGIES = ("random", "uncertainty", "entropy_sum", "coreset", "hybrid", "tta", "badge")
 MIN_CONF = 0.1
 
 
@@ -75,6 +77,32 @@ def k_center_greedy(emb: np.ndarray, centers: np.ndarray, k: int) -> list[int]:
         chosen.append(j)
         dist = np.minimum(dist, 1 - emb @ emb[j])
         dist[chosen] = -1
+    return chosen
+
+
+def kmeanspp(g: np.ndarray, k: int, rng: np.random.Generator, blocked=None) -> list[int]:
+    """k-means++ відбір рядків g: перший — з найбільшою нормою, далі з імовірністю ∝ D².
+    blocked(j, chosen) -> True, якщо j не можна брати поруч із уже вибраними (напр. сусідній кадр)."""
+    n = len(g)
+    if n == 0 or k <= 0:
+        return []
+    norms = (g ** 2).sum(1)
+    chosen = [int(np.argmax(norms))]
+    d2 = ((g - g[chosen[0]]) ** 2).sum(1)
+    while len(chosen) < min(k, n):
+        w = d2.copy()
+        w[chosen] = 0
+        if blocked is not None:
+            w[[j for j in range(n) if w[j] > 0 and blocked(j, chosen)]] = 0
+        if w.sum() <= 0:  # усе заблоковано або однакове — беремо найдальший з решти
+            rest = [j for j in range(n) if j not in set(chosen)]
+            if not rest:
+                break
+            j = max(rest, key=lambda r: d2[r])
+        else:
+            j = int(rng.choice(n, p=w / w.sum()))
+        chosen.append(j)
+        d2 = np.minimum(d2, ((g - g[j]) ** 2).sum(1))
     return chosen
 
 
@@ -160,10 +188,29 @@ class Selection:
     info: dict = field(default_factory=dict)
 
 
+def _spread(order: list[int], k: int, frames: dict[int, int] | None, gap: int) -> list[int]:
+    # жадібно за порядком, пропускаючи кадри поруч із уже взятими (майже дублікати)
+    if not frames or gap <= 0:
+        return order[:k]
+    out, taken = [], []
+    for i in order:
+        f = frames.get(i)
+        if f is not None and any(abs(f - t) < gap for t in taken):
+            continue
+        out.append(i)
+        if f is not None:
+            taken.append(f)
+        if len(out) == k:
+            return out
+    return out + [i for i in order if i not in set(out)][:k - len(out)]  # якщо пул вичерпано
+
+
 def select(strategy: str, model, unlabeled: list[int], labeled: list[int], paths: dict[int, Path],
            k: int, imgsz: int = 640, rng: random.Random | None = None, conf: float = 0.05,
-           hybrid_factor: int = 3, candidates: int = 0) -> Selection:
-    """candidates > 0 — оцінювати лише випадкову підвибірку пулу такого розміру (швидше)."""
+           hybrid_factor: int = 3, candidates: int = 0, frames: dict[int, int] | None = None,
+           frame_gap: int = 0) -> Selection:
+    """candidates > 0 — оцінювати лише випадкову підвибірку пулу такого розміру (швидше).
+    frame_gap > 0 — у раунд не беруться кадри відео ближче ніж frame_gap один до одного."""
     rng = rng or random.Random(0)
     if candidates and len(unlabeled) > candidates:
         unlabeled = rng.sample(unlabeled, candidates)
@@ -173,7 +220,8 @@ def select(strategy: str, model, unlabeled: list[int], labeled: list[int], paths
     info: dict = {"strategy": strategy, "n_candidates": len(unlabeled)}
     with mon:
         if strategy == "random":
-            chosen = rng.sample(unlabeled, k)
+            chosen = (_spread(rng.sample(unlabeled, len(unlabeled)), k, frames, frame_gap) if frame_gap
+                      else rng.sample(unlabeled, k))
             preds = dict(zip(chosen, predict(model, P(chosen), imgsz, conf)))
         elif strategy in ("uncertainty", "entropy_sum", "hybrid", "tta"):
             preds = dict(zip(unlabeled, predict(model, P(unlabeled), imgsz, conf)))
@@ -190,7 +238,22 @@ def select(strategy: str, model, unlabeled: list[int], labeled: list[int], paths
                 e = embed(model, P(cand + labeled), imgsz)
                 chosen = [cand[j] for j in k_center_greedy(e[:len(cand)], e[len(cand):], k)]
             else:
-                chosen = ranked[:k]
+                chosen = _spread(ranked, k, frames, frame_gap)
+            info["score_selected_mean"] = float(np.mean([score[i] for i in chosen]))
+            info["score_pool_mean"] = float(np.mean(list(score.values())))
+        elif strategy == "badge":
+            preds = dict(zip(unlabeled, predict(model, P(unlabeled), imgsz, conf)))
+            score = entropy_sum_scores(preds)
+            e = embed(model, P(unlabeled), imgsz)
+            e = e / np.maximum(np.linalg.norm(e, axis=1, keepdims=True), 1e-9)
+            g = e * np.array([score[i] for i in unlabeled])[:, None]
+            blocked = None
+            if frames and frame_gap > 0:
+                fr = [frames.get(i) for i in unlabeled]
+                blocked = lambda j, ch: fr[j] is not None and any(  # noqa: E731
+                    fr[c] is not None and abs(fr[j] - fr[c]) < frame_gap for c in ch)
+            sel = kmeanspp(g, k, np.random.default_rng(rng.randrange(2 ** 31)), blocked)
+            chosen = [unlabeled[j] for j in sel]
             info["score_selected_mean"] = float(np.mean([score[i] for i in chosen]))
             info["score_pool_mean"] = float(np.mean(list(score.values())))
         elif strategy == "coreset":
@@ -205,4 +268,4 @@ def select(strategy: str, model, unlabeled: list[int], labeled: list[int], paths
 
 
 __all__ = ["STRATEGIES", "entropy_sum_scores", "flip_boxes", "tta_disagreement", "k_center_greedy",
-           "ResourceMonitor", "predict", "embed", "Selection", "select"]
+           "ResourceMonitor", "predict", "embed", "Selection", "select", "kmeanspp", "_spread"]

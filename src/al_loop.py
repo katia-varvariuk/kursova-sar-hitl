@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import random
 import time
 from pathlib import Path
@@ -17,6 +18,7 @@ import yaml
 from ultralytics import YOLO
 
 import tracking
+from exp_sahi import evaluate
 from oracle import Oracle, iou_xywh
 from strategies import STRATEGIES, ResourceMonitor, select
 
@@ -24,6 +26,32 @@ ROOT = Path(__file__).resolve().parents[1]
 PRESETS = yaml.safe_load((ROOT / "configs/al_presets.yaml").read_text(encoding="utf-8"))["presets"]
 PREANN_CONF = 0.25
 MATCH_IOU = 0.5
+EVAL_CONF_LOW = 0.05  # для AP50; recall/precision — на робочому порозі 0.25 з exp_sahi
+
+
+def eval_fixed(det: YOLO, coco: dict, gt_path: Path, paths: dict[int, Path], imgsz: int) -> dict:
+    # одна оцінка для всіх моделей: фіксований поріг, а не поріг з максимумом F1 на тесті
+    preds, ids = [], sorted(paths)
+    for k in range(0, len(ids), 32):
+        part = ids[k:k + 32]
+        for i, r in zip(part, det.predict([str(paths[i]) for i in part], conf=EVAL_CONF_LOW, iou=0.6,
+                                          max_det=300, imgsz=imgsz, verbose=False)):
+            for (x1, y1, x2, y2), c in zip(r.boxes.xyxy.tolist(), r.boxes.conf.tolist()):
+                preds.append({"image_id": i, "category_id": 1, "bbox": [x1, y1, x2 - x1, y2 - y1], "score": c})
+    m = evaluate(coco, gt_path, preds)
+    return {"test_recall_c025": m["recall"], "test_precision_c025": m["precision"],
+            "test_AP50_coco": m["AP50"], "test_AP50_95_coco": m["AP50_95"]}
+
+
+def train_schedule(n_labeled: int, a) -> dict:
+    # однакова кількість ітерацій у кожному раунді (а не однакові епохи)
+    if not a.iters:
+        return {"epochs": a.epochs}
+    epochs = max(1, math.ceil(a.iters / math.ceil(n_labeled / a.train_batch)))
+    out = {"epochs": epochs}
+    if a.close_mosaic_frac >= 0:
+        out["close_mosaic"] = round(a.close_mosaic_frac * epochs)
+    return out
 
 
 def load_split(coco_path: Path, images_root: Path) -> tuple[dict, dict[int, Path]]:
@@ -96,7 +124,8 @@ def resume_state(a, oracle_log: Path, rounds_log: Path, preann_log: Path):
 
 def run(strategy: str, seed: int, a) -> None:
     pool_coco, pool_paths = load_split(a.pool_json, a.pool_images)
-    _, test_paths = load_split(a.test_json, a.test_images)
+    test_coco, test_paths = load_split(a.test_json, a.test_images)
+    frames = {im["id"]: im["frame_id"] for im in pool_coco["images"] if im.get("frame_id") is not None}
     truth_by_img: dict[int, np.ndarray] = {}
     for x in pool_coco["annotations"]:
         truth_by_img.setdefault(x["image_id"], []).append(x["bbox"])
@@ -143,7 +172,8 @@ def run(strategy: str, seed: int, a) -> None:
                            "init_weights": str(a.init_weights), "pool": str(a.pool_json),
                            "test": str(a.test_json), "pool_size": len(pool_ids),
                            "preset": a.preset, "candidates": a.candidates,
-                           "hybrid_factor": a.hybrid_factor,
+                           "hybrid_factor": a.hybrid_factor, "nbs": a.nbs, "iters": a.iters,
+                           "close_mosaic_frac": a.close_mosaic_frac, "frame_gap": a.frame_gap,
                            "git_commit": tracking.git_commit(), "tag": a.tag})
         if a.eval_init and not state:
             init_yaml = work / "data_init.yaml"
@@ -167,8 +197,9 @@ def run(strategy: str, seed: int, a) -> None:
                 "path": str(work), "train": str(work / f"train_r{r}.txt"),
                 "val": str(work / "test.txt"), "names": {0: "person"}}))
             model = YOLO(str(a.init_weights))
+            sched = train_schedule(len(labeled), a)
             with ResourceMonitor() as train_mon:
-                model.train(data=str(data_yaml), epochs=a.epochs, imgsz=a.imgsz, batch=a.train_batch,
+                model.train(data=str(data_yaml), **sched, nbs=a.nbs, imgsz=a.imgsz, batch=a.train_batch,
                             workers=a.workers, seed=seed, deterministic=True, val=False, plots=False,
                             verbose=False, project=str(work / "runs"), name=f"r{r}", exist_ok=True)
             det = YOLO(Path(model.trainer.save_dir) / "weights" / "last.pt")
@@ -177,13 +208,17 @@ def run(strategy: str, seed: int, a) -> None:
                         project=str(work / "runs"), name=f"r{r}_val", exist_ok=True)
             metrics = {"test_precision": float(m.box.mp), "test_recall": float(m.box.mr),
                        "test_mAP50": float(m.box.map50), "test_mAP50_95": float(m.box.map),
-                       "n_labeled": len(labeled), "n_queries": oracle.n_queries}
+                       "n_labeled": len(labeled), "n_queries": oracle.n_queries,
+                       **{f"train_{k}": v for k, v in sched.items()}}
+            if a.eval_fixed:
+                metrics.update(eval_fixed(det, test_coco, a.test_json, test_paths, a.imgsz))
             rec = {"round": r, **metrics, "train_eval_s": time.time() - t0,
                    **{f"train_{k}": v for k, v in train_mon.stats.items()}}
 
             if r < a.rounds and unlabeled:
                 sel = select(strategy, det, unlabeled, labeled, pool_paths, a.batch_size, a.imgsz,
-                             rng=sel_rng, hybrid_factor=a.hybrid_factor, candidates=a.candidates)
+                             rng=sel_rng, hybrid_factor=a.hybrid_factor, candidates=a.candidates,
+                             frames=frames, frame_gap=a.frame_gap)
                 chosen, chosen_set, unc, pred_by_id = sel.chosen, set(sel.chosen), sel.unc, sel.preds
                 rec.update({"selected_unc_mean": float(np.mean([unc[i] for i in chosen])),
                             **{k: v for k, v in sel.info.items() if k != "strategy"}})
@@ -230,6 +265,16 @@ def main() -> None:
     ap.add_argument("--epochs", type=int, default=15)
     ap.add_argument("--imgsz", type=int, default=640)
     ap.add_argument("--train-batch", type=int, default=8)
+    ap.add_argument("--nbs", type=int, default=64,
+                    help="номінальний батч Ultralytics; 8 при --train-batch 8 — крок оптимізатора на кожному батчі")
+    ap.add_argument("--iters", type=int, default=0,
+                    help="однакова кількість ітерацій (батчів) на раунд замість --epochs; 0 — як раніше")
+    ap.add_argument("--close-mosaic-frac", type=float, default=0.1,
+                    help="частка останніх епох без мозаїки (лише з --iters); <0 — за замовчуванням Ultralytics")
+    ap.add_argument("--frame-gap", type=int, default=0,
+                    help="у раунд не брати кадри відео ближче ніж на стільки frame_id один до одного")
+    ap.add_argument("--eval-fixed", action="store_true",
+                    help="додатково recall/precision за conf 0.25 і AP50 (COCOeval) на тесті")
     ap.add_argument("--pool-limit", type=int, default=0)
     ap.add_argument("--eval-init", action="store_true",
                     help="оцінити стартові ваги на тесті до будь-якого донавчання")
