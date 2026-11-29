@@ -1,6 +1,7 @@
 """Пояснюваність YOLO11n: карта оцінок голови і оклюзія на прикладах з тесту SARD (влучання, пропуск, хибна рамка).
 
   python src/explain.py
+  python src/explain.py --compare      # COCO / після C2A / після АМН на тих самих знімках
 """
 from __future__ import annotations
 
@@ -91,7 +92,102 @@ def pick_examples(model: YOLO, coco: dict) -> list[tuple[str, dict, np.ndarray, 
     return [(k, *v[1]) for k, v in best.items() if v[1] is not None]
 
 
+COMPARE = {"COCO": "yolo11n.pt", "після C2A": str(ROOT / "models/yolo11n_c2a.pt"),
+           "після АМН на SARD": str(WEIGHTS)}
+
+
+def focus_stats(smap: np.ndarray, g: np.ndarray) -> dict:
+    # куди дивиться модель: частка «тепла» в рамках людей і чи найгарячіша точка в рамці
+    inside = np.zeros(smap.shape, bool)
+    for x, y, w, h in g:
+        inside[int(y):int(np.ceil(y + h)), int(x):int(np.ceil(x + w))] = True
+    tot = smap.sum()
+    iy, ix = np.unravel_index(smap.argmax(), smap.shape)
+    return {"heat_in_boxes": float(smap[inside].sum() / tot) if tot > 0 else 0.0,
+            "box_area": float(inside.mean()), "peak_in_box": bool(inside[iy, ix]),
+            "max_in": float(smap[inside].max()), "max_out": float(smap[~inside].max())}
+
+
+def compare(n_show: int, n_stats: int, seed: int) -> None:
+    import pandas as pd
+    coco = json.loads(TEST.read_text(encoding="utf-8"))
+    gts: dict[int, list] = {}
+    for a in coco["annotations"]:
+        gts.setdefault(a["image_id"], []).append(a["bbox"])
+    with_people = sorted(i for i in gts)
+    rng = np.random.default_rng(seed)
+    order = rng.permutation(with_people).tolist()
+    stats_ids = order if n_stats <= 0 else order[:n_stats]  # 0 — увесь тест з людьми
+    show_ids = order[:n_show]
+    by_id = {im["id"]: im for im in coco["images"]}
+    nets = {k: YOLO(w).model.to(DEVICE).eval() for k, w in COMPARE.items()}
+    rows, maps = [], {}
+    for i in stats_ids:
+        img = Image.open(IMAGES / by_id[i]["file_name"]).convert("RGB")
+        g = np.array(gts[i], float).reshape(-1, 4)
+        for k, net in nets.items():
+            m = score_map(net, img)
+            rows.append({"model": k, "image_id": i, **focus_stats(m, g)})
+            if i in show_ids:
+                maps[(i, k)] = m
+    df = pd.DataFrame(rows)
+    def ci(col: str) -> dict:
+        # бутстреп за знімками, 95%
+        out = {}
+        for k, g in df.groupby("model", sort=False):
+            v = g[col].to_numpy(float)
+            b = np.random.default_rng(0).choice(v, size=(2000, len(v))).mean(1)
+            out[k] = f"[{np.percentile(b, 2.5):.3f}; {np.percentile(b, 97.5):.3f}]"
+        return out
+    s = df.groupby("model", sort=False).agg(images=("image_id", "nunique"),
+                                            heat_in_boxes=("heat_in_boxes", "mean"),
+                                            box_area=("box_area", "mean"),
+                                            peak_in_box=("peak_in_box", "mean"),
+                                            max_in=("max_in", "mean"), max_out=("max_out", "mean")).reset_index()
+    s["heat_in_boxes_ci95"] = s["model"].map(ci("heat_in_boxes"))
+    s["peak_in_box_ci95"] = s["model"].map(ci("peak_in_box"))
+    s["images_without_people_skipped"] = len(coco["images"]) - len(with_people)
+    df.to_csv(ROOT / "reports/tables/explain_compare_per_image.csv", index=False)
+    tab = ROOT / "reports/tables/explain_compare.csv"
+    s.to_csv(tab, index=False)
+    print(s.round(3).to_string(index=False))
+
+    fig, axes = plt.subplots(len(show_ids), 1 + len(nets), figsize=(3.6 * (1 + len(nets)), 3.6 * len(show_ids)),
+                             squeeze=False)
+    for r, i in enumerate(show_ids):
+        img = Image.open(IMAGES / by_id[i]["file_name"]).convert("RGB")
+        for c, k in enumerate([None, *nets]):
+            ax = axes[r, c]
+            ax.imshow(img)
+            if k is not None:
+                m = maps[(i, k)]
+                ax.imshow(m / (m.max() + 1e-9), cmap="inferno", alpha=0.65, vmin=0, vmax=1)
+                ax.text(4, 20, f"max {m.max():.2f}", color="white", fontsize=8,
+                        bbox={"facecolor": "black", "alpha": 0.5, "pad": 1})
+            for b in gts[i]:
+                ax.add_patch(Rectangle(b[:2], b[2], b[3], fill=False, ec="white", ls="--", lw=1.2))
+            ax.set_axis_off()
+            if r == 0:
+                ax.set_title("знімок" if k is None else k, fontsize=10)
+    fig.suptitle("Оцінка «людина» до NMS (нормовано на максимум знімка). Біла пунктирна — люди за розміткою",
+                 fontsize=11)
+    fig.tight_layout(rect=(0, 0, 1, 0.975))
+    out = ROOT / "reports/figures"
+    for ext in ("png", "svg"):
+        fig.savefig(out / f"explain_compare.{ext}", dpi=130)
+    print("->", tab, out / "explain_compare.png")
+
+
 def main() -> None:
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--compare", action="store_true", help="COCO vs C2A vs АМН на тих самих знімках")
+    ap.add_argument("--n-show", type=int, default=5)
+    ap.add_argument("--n-stats", type=int, default=0, help="скільки знімків для статистики; 0 — увесь тест з людьми")
+    ap.add_argument("--seed", type=int, default=0)
+    a = ap.parse_args()
+    if a.compare:
+        return compare(a.n_show, a.n_stats, a.seed)
     model = YOLO(str(WEIGHTS))
     net = model.model.to(DEVICE).eval()
     coco = json.loads(TEST.read_text(encoding="utf-8"))
