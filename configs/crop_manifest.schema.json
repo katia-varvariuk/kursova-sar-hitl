@@ -12,7 +12,8 @@
         "vlm",
         "annotator",
         "expert",
-        "consensus"
+        "consensus",
+        "auto_agreement"
        ],
        "type": "string"
       },
@@ -21,6 +22,27 @@
       }
      ],
      "title": "Pose"
+    },
+    "visibility": {
+     "anyOf": [
+      {
+       "enum": [
+        "original_dataset",
+        "model",
+        "vlm",
+        "annotator",
+        "expert",
+        "consensus",
+        "auto_agreement"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Visibility"
     },
     "environment": {
      "anyOf": [
@@ -31,7 +53,8 @@
         "vlm",
         "annotator",
         "expert",
-        "consensus"
+        "consensus",
+        "auto_agreement"
        ],
        "type": "string"
       },
@@ -68,7 +91,8 @@
         "vlm",
         "annotator",
         "expert",
-        "consensus"
+        "consensus",
+        "auto_agreement"
        ],
        "type": "string"
       },
@@ -87,7 +111,8 @@
         "vlm",
         "annotator",
         "expert",
-        "consensus"
+        "consensus",
+        "auto_agreement"
        ],
        "type": "string"
       },
@@ -290,7 +315,8 @@
     "vlm",
     "annotator",
     "expert",
-    "consensus"
+    "consensus",
+    "auto_agreement"
    ],
    "title": "Provenance",
    "type": "string"

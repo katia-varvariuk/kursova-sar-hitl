@@ -7,7 +7,7 @@ attributes:
   pose: [standing, walking, sitting, bent, kneeling, lying, unknown]
   visibility: [full, partial, partially_buried, unknown]
   modality: [rgb, thermal]
-  provenance: [original_dataset, model, vlm, annotator, expert, consensus]
+  provenance: [original_dataset, model, vlm, annotator, expert, consensus, auto_agreement]
 
 # Гармонізація поз: id з вихідного датасету -> pose зі схеми.
 pose_maps:

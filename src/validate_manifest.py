@@ -20,7 +20,7 @@ SCHEMA_PATH = ROOT / "configs/crop_manifest.schema.json"
 SYNTHETIC = {"c2a"}
 REAL = {"sard"}
 
-Provenance = Literal["original_dataset", "model", "vlm", "annotator", "expert", "consensus"]
+Provenance = Literal["original_dataset", "model", "vlm", "annotator", "expert", "consensus", "auto_agreement"]
 
 
 class Attributes(BaseModel):
@@ -36,6 +36,7 @@ class Attributes(BaseModel):
 class AttributeProvenance(BaseModel):
     model_config = ConfigDict(extra="forbid")
     pose: Optional[Provenance]
+    visibility: Optional[Provenance] = None
     environment: Optional[Provenance]
     group: Optional[Literal["rule", "annotator", "expert", "vlm", "model"]]
     keypoints: Optional[Provenance]

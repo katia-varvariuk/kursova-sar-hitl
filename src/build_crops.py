@@ -200,7 +200,10 @@ def main() -> None:
                         },
                         "provenance": attrs.get("provenance", "original_dataset"),
                         "attribute_provenance": {
-                            "pose": "original_dataset" if attrs.get("pose", "unknown") != "unknown" else None,
+                            "pose": attrs.get("pose_provenance", "original_dataset")
+                            if attrs.get("pose", "unknown") != "unknown" else None,
+                            "visibility": attrs.get("visibility_provenance", "original_dataset")
+                            if attrs.get("visibility", "unknown") != "unknown" else None,
                             "environment": "original_dataset",
                             "group": "rule",
                             "keypoints": "model" if kp else None,

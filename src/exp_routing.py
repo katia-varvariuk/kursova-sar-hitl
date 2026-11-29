@@ -20,6 +20,7 @@ from routing import RoutingConfig, evaluate, grid, route_all
 ROOT = Path(__file__).resolve().parents[1]
 GRID = {"conf_accept": [0.3, 0.4, 0.5, 0.6, 0.7], "iou_accept": [0.5, 0.6, 0.7],
         "conf_extra": [0.3, 0.5, 0.7], "conf_reject": [0.05, 0.1, 0.2, 0.3]}
+GRID_EXT = {"ext_accept": [0.1, 0.25, 0.4], "ext_extra": [0.3, 0.5], "ext_reject": [0.05, 0.1]}
 
 
 def labels_by_img(coco: dict) -> dict[int, tuple[list[int], np.ndarray]]:
@@ -75,7 +76,13 @@ def main() -> None:
     ap.add_argument("--weights", type=Path, default=ROOT / "runs/baseline_c2a/yolo11n_e30/weights/best.pt")
     ap.add_argument("--target", type=float, default=0.95)
     ap.add_argument("--tag", default="main")
+    ap.add_argument("--external", default=None, help="третій сигнал: модель з external_detector.py (лише sard)")
     a = ap.parse_args()
+    ext = None
+    if a.external:
+        from external_detector import cached
+        ext = cached(a.external, "test")
+    keys = list(asdict(RoutingConfig())) if ext is not None else list(GRID)
     tracking.setup("routing")
     out_dir = ROOT / "logs/routing"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -93,21 +100,24 @@ def main() -> None:
         calib, evalu = set(ids[: len(ids) // 2]), set(ids[len(ids) // 2:])
 
         rows = []
-        for cfg in grid(GRID):
-            r = route_all({i: labels[i] for i in calib}, {i: preds[i] for i in calib}, cfg)
+        for cfg in grid({**GRID, **(GRID_EXT if ext is not None else {})}):
+            r = route_all({i: labels[i] for i in calib}, {i: preds[i] for i in calib}, cfg,
+                          None if ext is None else {i: ext[i] for i in calib})
             m = evaluate(r, subset(calib, errors), truth_boxes, labels)
             rows.append({**asdict(cfg), **m})
         feasible = [r for r in rows if r["errors_to_human_frac"] >= a.target]
         best = min(feasible, key=lambda r: r["human_items"]) if feasible else \
             max(rows, key=lambda r: r["errors_to_human_frac"])
-        cfg = RoutingConfig(**{k: best[k] for k in asdict(RoutingConfig())})
-        routes = route_all({i: labels[i] for i in evalu}, {i: preds[i] for i in evalu}, cfg)
+        cfg = RoutingConfig(**{k: best[k] for k in keys})
+        routes = route_all({i: labels[i] for i in evalu}, {i: preds[i] for i in evalu}, cfg,
+                           None if ext is None else {i: ext[i] for i in evalu})
         m_eval = evaluate(routes, subset(evalu, errors), truth_boxes, labels)
 
         tag = f"{a.tag}_{a.dataset}_seed{seed}"
         (out_dir / f"eval_{tag}.json").write_text(json.dumps({
             "dataset": a.dataset, "seed": seed, "target": a.target, "feasible": bool(feasible),
-            "config": asdict(cfg), "calib": {k: v for k, v in best.items() if k not in asdict(cfg)},
+            "external": a.external, "config": {k: asdict(cfg)[k] for k in keys},
+            "calib": {k: v for k, v in best.items() if k not in asdict(cfg)},
             "eval": m_eval}, indent=2))
         (out_dir / f"grid_{tag}.json").write_text(json.dumps(rows))
         (out_dir / f"routes_{tag}.json").write_text(json.dumps({
@@ -118,14 +128,14 @@ def main() -> None:
             mlflow.log_params({"dataset": a.dataset, "seed": seed, "target": a.target,
                                "target_feasible_on_calib": bool(feasible),
                                "weights": str(a.weights) if a.dataset == "sard" else f"q1:{a.q1_tag}",
-                               "git_commit": tracking.git_commit(),
-                               **{f"chosen_{k}": v for k, v in asdict(cfg).items()}})
+                               "external": a.external or "none", "git_commit": tracking.git_commit(),
+                               **{f"chosen_{k}": asdict(cfg)[k] for k in keys}})
             mlflow.log_metrics({f"calib_{k}": float(v) for k, v in best.items()
                                 if k not in asdict(cfg)})
             mlflow.log_metrics({f"eval_{k}": float(v) for k, v in m_eval.items()})
             mlflow.log_artifact(str(out_dir / f"grid_{tag}.json"), "grid")
             mlflow.log_artifact(str(out_dir / f"routes_{tag}.json"), "routes")
-        print(tag, "cfg", asdict(cfg), "| eval", {k: (round(v, 3) if isinstance(v, float) else v)
+        print(tag, "cfg", {k: asdict(cfg)[k] for k in keys}, "| eval", {k: (round(v, 3) if isinstance(v, float) else v)
                                                   for k, v in m_eval.items()})
 
 

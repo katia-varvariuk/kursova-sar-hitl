@@ -23,16 +23,18 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 import tracking  # noqa: F401 — вимикає підказку MLflow до його імпорту
-from exp_q1_audit import uncertainty_scores
 from labelstudio_io import LS, rel_url
 from oracle import NoiseConfig, iou_xywh, make_noisy
+from external_detector import MODELS as EXT_MODELS, detect as ext_detect
 from routing import RoutingConfig, route_one
+from strategies import STRATEGIES, select
 
 ROOT = Path(__file__).resolve().parents[1]
 WORK = Path(os.environ.get("ORCH_WORK", ROOT / "data/work/orchestrator"))
 STATE_PATH = WORK / "state.json"
 EVENTS = Path(os.environ.get("ORCH_EVENTS", ROOT / "logs/orchestrator/events.jsonl"))
 SCHEMA = yaml.safe_load((ROOT / "configs/schema.yaml").read_text(encoding="utf-8"))
+PRESETS = yaml.safe_load((ROOT / "configs/al_presets.yaml").read_text(encoding="utf-8"))["presets"]
 
 DATASETS = {  # набір -> (каталог, пул для розмітки, тест)
     "c2a": (ROOT / "data/processed/c2a", "train", "val"),
@@ -121,9 +123,14 @@ class InitReq(BaseModel):
 
 class SelectReq(BaseModel):
     k: int = 20
-    strategy: Literal["uncertainty", "random"] = "uncertainty"
-    candidates: int = Field(0, description="для uncertainty: оцінювати випадкову підвибірку пулу (0 — весь)")
+    strategy: Literal[STRATEGIES] = "uncertainty"
+    preset: Literal[tuple(PRESETS)] | None = Field(None, description="режим з configs/al_presets.yaml; "
+                                                                     "задає strategy і candidates")
+    candidates: int = Field(0, description="оцінювати випадкову підвибірку пулу (0 — весь)")
+    hybrid_factor: int = 3
     conf: float = 0.05
+    external: Literal[tuple(EXT_MODELS)] | None = Field(
+        "yoloworld_l", description="третій сигнал: готовий зовнішній детектор (None — лише наша модель)")
 
 
 class TrainReq(BaseModel):
@@ -188,19 +195,6 @@ def init(req: InitReq):
 
 # ---------------- раунд: відбір + маршрутизація ----------------
 
-def _predict(weights: str, paths: list[Path], conf: float) -> list[np.ndarray]:
-    from ultralytics import YOLO
-    model = YOLO(str(ROOT / weights))
-    out = []
-    for i in range(0, len(paths), 16):
-        for r in model.predict([str(p) for p in paths[i:i + 16]], conf=conf, iou=0.6,
-                               max_det=300, verbose=False):
-            xyxy = r.boxes.xyxy.cpu().numpy()
-            c = r.boxes.conf.cpu().numpy()[:, None]
-            out.append(np.hstack([xyxy, c]) if len(c) else np.zeros((0, 5)))
-    return out
-
-
 def _region(box_xywh, W: int, H: int, text: str, score: float | None = None) -> dict:
     x, y, w, h = (float(v) for v in box_xywh)
     r = {"from_name": "person_box", "to_name": "image", "type": "rectanglelabels",
@@ -210,6 +204,12 @@ def _region(box_xywh, W: int, H: int, text: str, score: float | None = None) -> 
     if score is not None:
         r["score"] = float(score)
     return r
+
+
+@app.get("/presets")
+def presets():
+    """Режими відбору для користувача (швидко / збалансовано / якісно)."""
+    return PRESETS
 
 
 @app.post("/rounds/select")
@@ -223,18 +223,19 @@ def select_round(req: SelectReq):
     rng = random.Random(f"{st['seed']}-{st['round']}")
     k = min(req.k, len(unl))
     t0 = time.time()
-    if req.strategy == "uncertainty":
-        cand = rng.sample(unl, min(req.candidates, len(unl))) if req.candidates else unl
-        preds = dict(zip(cand, _predict(st["current_weights"],
-                                        [image_path(st, st["images"][i]) for i in cand], req.conf)))
-        unc = uncertainty_scores(preds)
-        chosen = sorted(cand, key=lambda i: -unc[i])[:k]
-    else:
-        chosen = rng.sample(unl, k)
-        preds = dict(zip(chosen, _predict(st["current_weights"],
-                                          [image_path(st, st["images"][i]) for i in chosen], req.conf)))
-        unc = uncertainty_scores(preds)
-    cfg = RoutingConfig(**st["routing"])
+    strategy, candidates, factor = req.strategy, req.candidates, req.hybrid_factor
+    if req.preset:
+        p = PRESETS[req.preset]
+        strategy, candidates, factor = p["strategy"], p.get("candidates", 0), p.get("hybrid_factor", 3)
+    from ultralytics import YOLO
+    labeled = [i for i, im in st["images"].items() if im["status"] != "unlabeled"]
+    paths = {i: image_path(st, im) for i, im in st["images"].items()}
+    sel = select(strategy, YOLO(str(ROOT / st["current_weights"])), unl, labeled, paths, k,
+                 rng=rng, conf=req.conf, hybrid_factor=factor, candidates=candidates)
+    chosen, preds, unc = sel.chosen, sel.preds, sel.unc
+    # пороги зовнішнього сигналу — обрані в exp_routing --external на SARD
+    cfg = RoutingConfig(**{"ext_accept": 0.1, "ext_extra": 0.3, "ext_reject": 0.05, **st["routing"]})
+    ext = dict(zip(chosen, ext_detect(req.external, [paths[i] for i in chosen]))) if req.external else {}
     rnd = st["round"] + 1
     tasks, counts = [], {"auto_accepted": 0, "auto_rejected": 0, "to_human": 0}
     decisions = {}
@@ -242,9 +243,10 @@ def select_round(req: SelectReq):
         im = st["images"][i]
         labs = im["orig_labels"]
         lab_xywh = np.array([b["bbox"] for b in labs], dtype=float).reshape(-1, 4)
-        route = route_one([b["ann_id"] for b in labs], lab_xywh, preds[i], cfg)
+        route = route_one([b["ann_id"] for b in labs], lab_xywh, preds[i], cfg, ext.get(i))
         dec = {"auto_reject": route.auto_reject, "label_decision": route.label_decision,
-               "extra_boxes": route.extra_boxes.tolist(), "uncertainty": unc[i], "round": rnd}
+               "extra_boxes": route.extra_boxes.tolist(), "extra_source": route.extra_source,
+               "uncertainty": unc[i], "round": rnd}
         decisions[i] = dec
         if route.auto_reject:
             counts["auto_rejected"] += 1
@@ -253,18 +255,19 @@ def select_round(req: SelectReq):
         else:
             counts["to_human"] += 1
             W, H = im["width"], im["height"]
-            result = [_region(b["bbox"], W, H, "ПЕРЕВІРИТИ: модель не підтверджує" if d == "human"
-                              else "модель підтверджує")
+            result = [_region(b["bbox"], W, H, "ПЕРЕВІРИТИ: моделі не підтверджують" if d == "human"
+                              else "моделі підтверджують")
                       for b, d in zip(labs, route.label_decision)]
-            result += [_region(b, W, H, "пропущена людина? (бачить лише модель)")
-                       for b in route.extra_boxes]
+            result += [_region(b, W, H, "пропущена людина? (бачить лише " +
+                               ("зовнішня модель)" if src == "external" else "наша модель)"))
+                       for b, src in zip(route.extra_boxes, route.extra_source)]
             n_items = route.n_human_items
             tasks.append({
                 "data": {"image": rel_url(image_path(st, im)), "image_id": int(i),
                          "dataset": st["dataset"], "file_name": im["file_name"], "mode": "routed",
                          "round": rnd, "n_human_items": n_items,
                          "hint": (f"Перевірте {n_items} позначених елемент(и): рамки «ПЕРЕВІРИТИ» і "
-                                  "«пропущена людина?». Решту модель уже підтвердила. "
+                                  "«пропущена людина?». Решту обидві моделі вже підтвердили. "
                                   "Потім вердикт 1/2/3.")},
                 "predictions": [{"model_version": st["model_version"], "score": unc[i],
                                  "result": result}]})
@@ -293,16 +296,17 @@ def select_round(req: SelectReq):
                 im.update(status="auto_rejected", final=[], decided_by="routing")
             elif "human" not in dec["label_decision"] and not dec["extra_boxes"]:
                 im.update(status="auto_accepted", decided_by="routing",
-                          final=[{"bbox": b["bbox"], "provenance": "consensus",
+                          final=[{"bbox": b["bbox"], "provenance": "auto_agreement",
                                   "attributes": b["attributes"]} for b in im["orig_labels"]])
             else:
                 im.update(status="pending_human", task_id=task_ids.get(i))
         st2["round"] = rnd
-        st2["rounds"].append({"round": rnd, "ts": now(), "strategy": req.strategy, "k": k,
+        st2["rounds"].append({"round": rnd, "ts": now(), "strategy": strategy, "preset": req.preset, "external": req.external,
+                              "k": k, **{x: v for x, v in sel.info.items() if x != "strategy"},
                               "model_version": st2["model_version"], **counts,
                               "seconds": round(time.time() - t0, 1),
                               "selected_unc_mean": float(np.mean([unc[i] for i in chosen]))})
-    log_event("round_selected", round=rnd, strategy=req.strategy, images=[int(i) for i in chosen],
+    log_event("round_selected", round=rnd, strategy=strategy, images=[int(i) for i in chosen],
               **counts, missing_task_ids=len(tasks) - len(task_ids))
     return {"round": rnd, "selected": len(chosen), **counts,
             "label_studio": f"{os.environ.get('LABEL_STUDIO_PUBLIC_URL', LS().url)}/projects/{st['project_id']}"}
@@ -328,11 +332,14 @@ def _parse_annotation(ann: dict, W: int, H: int) -> tuple[list[dict], str | None
 
 
 def _provenance(final: list[dict], im: dict) -> None:
-    """consensus — рамка розмітки, яку підтвердила модель і людина лишила;"""
+    """auto_agreement — рамку розмітки підтвердив детектор (збіг сигналів, не згода людей) і людина її лишила;"""
     labs = im["orig_labels"]
     dec = im.get("route", {}).get("label_decision", ["human"] * len(labs))
-    src = [(b["bbox"], "consensus" if d == "auto_accept" else "original_dataset") for b, d in zip(labs, dec)]
-    src += [(b, "model") for b in im.get("route", {}).get("extra_boxes", [])]
+    src = [(b["bbox"], "auto_agreement" if d == "auto_accept" else "original_dataset") for b, d in zip(labs, dec)]
+    route = im.get("route", {})
+    extra = route.get("extra_boxes", [])
+    kinds = route.get("extra_source", ["model"] * len(extra))
+    src += [(b, "vlm" if k == "external" else "model") for b, k in zip(extra, kinds)]
     used = set()
     for f in final:
         f["provenance"] = "annotator"

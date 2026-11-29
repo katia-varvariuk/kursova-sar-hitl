@@ -1,0 +1,30 @@
+<!-- Поза і видимість для готових рамок SARD. Клік на рамку -> поза q–u, видимість a–f. -->
+<View>
+  <Header value="Поза і видимість кожної людини"/>
+  <Text name="hint" value="$hint"/>
+  <Image name="image" value="$image" zoom="true" zoomControl="true" rotateControl="false"/>
+
+  <RectangleLabels name="person_box" toName="image" strokeWidth="1" opacity="0.6">
+    <Label value="person" background="#e8590c" hotkey="p"/>
+  </RectangleLabels>
+
+  <View visibleWhen="region-selected">
+    <Header value="Поза" size="5"/>
+    <Choices name="pose" toName="image" perRegion="true" choice="single" showInline="true">
+      <Choice value="стоїть" alias="standing" hotkey="q"/>
+      <Choice value="йде" alias="walking" hotkey="w"/>
+      <Choice value="сидить" alias="sitting" hotkey="e"/>
+      <Choice value="нахилена" alias="bent" hotkey="r"/>
+      <Choice value="на колінах" alias="kneeling" hotkey="t"/>
+      <Choice value="лежить" alias="lying" hotkey="y"/>
+      <Choice value="невизначено" alias="unknown" hotkey="u"/>
+    </Choices>
+    <Header value="Видимість" size="5"/>
+    <Choices name="visibility" toName="image" perRegion="true" choice="single" showInline="true">
+      <Choice value="повна" alias="full" hotkey="a"/>
+      <Choice value="часткова" alias="partial" hotkey="s"/>
+      <Choice value="частково засипана" alias="partially_buried" hotkey="d"/>
+      <Choice value="невизначено" alias="unknown" hotkey="f"/>
+    </Choices>
+  </View>
+</View>

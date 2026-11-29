@@ -17,6 +17,10 @@ class RoutingConfig:
     iou_accept: float = 0.5
     conf_extra: float = 0.5
     conf_reject: float = 0.1
+    # третій сигнал: зовнішній детектор (використовується, лише якщо передано його передбачення)
+    ext_accept: float = 0.25
+    ext_extra: float = 0.5
+    ext_reject: float = 0.1
 
 
 @dataclass
@@ -25,6 +29,7 @@ class ImageRoute:
     label_ids: list[int]                  # id анотацій розмітки
     label_decision: list[str]             # auto_accept | human для кожної
     extra_boxes: np.ndarray = field(default_factory=lambda: np.zeros((0, 4)))  # xywh -> human
+    extra_source: list[str] = field(default_factory=list)  # model | external для кожної extra
 
     @property
     def to_human(self) -> bool:
@@ -41,38 +46,62 @@ def _xywh(p: np.ndarray) -> np.ndarray:
     return b
 
 
+def _match(labels_xywh: np.ndarray, pred: np.ndarray, conf: float, iou_min: float
+           ) -> tuple[set[int], set[int]]:
+    # жадібне зіставлення рамок розмітки з упевненими передбаченнями
+    lab_ok: set[int] = set()
+    used: set[int] = set()
+    if not len(pred) or not len(labels_xywh):
+        return lab_ok, used
+    iou = iou_xywh(labels_xywh, _xywh(pred))
+    iou[:, pred[:, 4] < conf] = -1
+    while iou.size and iou.max() >= iou_min:
+        i, j = np.unravel_index(iou.argmax(), iou.shape)
+        lab_ok.add(int(i))
+        used.add(int(j))
+        iou[i, :] = -1
+        iou[:, j] = -1
+    return lab_ok, used
+
+
 def route_one(label_ids: list[int], labels_xywh: np.ndarray, pred_xyxyc: np.ndarray,
-              cfg: RoutingConfig) -> ImageRoute:
+              cfg: RoutingConfig, ext_xyxyc: np.ndarray | None = None) -> ImageRoute:
     pred = pred_xyxyc if len(pred_xyxyc) else np.zeros((0, 5))
-    if len(labels_xywh) == 0 and not (pred[:, 4] >= cfg.conf_reject).any():
+    ext = None if ext_xyxyc is None else (ext_xyxyc if len(ext_xyxyc) else np.zeros((0, 5)))
+    quiet_ext = ext is None or not (ext[:, 4] >= cfg.ext_reject).any()
+    if len(labels_xywh) == 0 and not (pred[:, 4] >= cfg.conf_reject).any() and quiet_ext:
         return ImageRoute(True, [], [])
-    strong = pred[pred[:, 4] >= min(cfg.conf_accept, cfg.conf_extra)]
-    decision = ["human"] * len(labels_xywh)
-    matched_p: set[int] = set()
-    if len(strong) and len(labels_xywh):
-        acc = strong[:, 4] >= cfg.conf_accept
-        iou = iou_xywh(labels_xywh, _xywh(strong))
-        iou[:, ~acc] = -1
-        while iou.size and iou.max() >= cfg.iou_accept:
-            i, j = np.unravel_index(iou.argmax(), iou.shape)
-            decision[i] = "auto_accept"
-            matched_p.add(j)
-            iou[i, :] = -1
-            iou[:, j] = -1
-    extra_idx = [j for j in range(len(strong))
-                 if j not in matched_p and strong[j, 4] >= cfg.conf_extra]
-    extra = _xywh(strong[extra_idx]) if extra_idx else np.zeros((0, 4))
+    own_ok, own_used = _match(labels_xywh, pred, cfg.conf_accept, cfg.iou_accept)
+    ok = own_ok
+    if ext is not None:
+        ext_ok, ext_used = _match(labels_xywh, ext, cfg.ext_accept, cfg.iou_accept)
+        ok = own_ok & ext_ok  # авто лише коли погоджуються всі три сигнали
+    decision = ["auto_accept" if i in ok else "human" for i in range(len(labels_xywh))]
+
+    own_x = [j for j in range(len(pred)) if j not in own_used and pred[j, 4] >= cfg.conf_extra]
+    extra = _xywh(pred[own_x]) if own_x else np.zeros((0, 4))
+    source = ["model"] * len(extra)
+    if ext is not None:
+        ext_x = [j for j in range(len(ext)) if j not in ext_used and ext[j, 4] >= cfg.ext_extra]
+        if ext_x:
+            e = _xywh(ext[ext_x])
+            if len(extra):
+                e = e[iou_xywh(e, extra).max(axis=1) < 0.5]  # без дублів рамок нашої моделі
+            extra = np.vstack([extra, e]) if len(e) else extra
+            source += ["external"] * len(e)
     if len(extra) and "human" in decision:
         hum = labels_xywh[[k for k, d in enumerate(decision) if d == "human"]]
         keep = iou_xywh(extra, hum).max(axis=1) < MISS_CATCH_IOU
         extra = extra[keep]
-    return ImageRoute(False, list(label_ids), decision, extra)
+        source = [s for s, k in zip(source, keep) if k]
+    return ImageRoute(False, list(label_ids), decision, extra, source)
 
 
 def route_all(labels: dict[int, tuple[list[int], np.ndarray]], preds: dict[int, np.ndarray],
-              cfg: RoutingConfig) -> dict[int, ImageRoute]:
+              cfg: RoutingConfig, ext: dict[int, np.ndarray] | None = None) -> dict[int, ImageRoute]:
     empty = ([], np.zeros((0, 4)))
-    return {i: route_one(*labels.get(i, empty), preds.get(i, np.zeros((0, 5))), cfg) for i in preds}
+    return {i: route_one(*labels.get(i, empty), preds.get(i, np.zeros((0, 5))), cfg,
+                         None if ext is None else ext.get(i, np.zeros((0, 5)))) for i in preds}
 
 
 def evaluate(routes: dict[int, ImageRoute], errors: list[dict], truth_by_img: dict[int, np.ndarray],
