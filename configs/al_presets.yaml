@@ -1,0 +1,22 @@
+# Режими активного навчання для користувача: швидкість ↔ якість ↔ ресурси.
+# Попередні значення; уточнюються за результатами scripts/run_strategies.ps1 (reports/tables/al_strategies.csv).
+presets:
+  fast:
+    description: "Швидко: одна оцінка частини пулу, коротке навчання. Менше якості, мало RAM/VRAM."
+    strategy: entropy_sum
+    candidates: 1000
+    epochs: 10
+    imgsz: 640
+  balanced:
+    description: "Збалансовано: невизначеність + різноманітність на всьому пулі."
+    strategy: hybrid
+    candidates: 0
+    hybrid_factor: 3
+    epochs: 15
+    imgsz: 640
+  quality:
+    description: "Якісно: стабільність прогнозу (TTA, два проходи пулу), довше навчання."
+    strategy: tta
+    candidates: 0
+    epochs: 25
+    imgsz: 640

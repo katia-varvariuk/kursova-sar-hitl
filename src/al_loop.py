@@ -1,6 +1,7 @@
-"""Цикл активного навчання (питання 2): відбір random / uncertainty, оракул, донавчання YOLO.
+"""Цикл активного навчання (питання 2): відбір (strategies.py), оракул, донавчання YOLO.
 
-  python src/al_loop.py --strategy random uncertainty --seeds 0 1 2
+  python src/al_loop.py --strategy random uncertainty hybrid --seeds 0 1 2
+  python src/al_loop.py --preset balanced --seeds 0
 """
 from __future__ import annotations
 
@@ -16,10 +17,11 @@ import yaml
 from ultralytics import YOLO
 
 import tracking
-from exp_q1_audit import uncertainty_scores
 from oracle import Oracle, iou_xywh
+from strategies import STRATEGIES, ResourceMonitor, select
 
 ROOT = Path(__file__).resolve().parents[1]
+PRESETS = yaml.safe_load((ROOT / "configs/al_presets.yaml").read_text(encoding="utf-8"))["presets"]
 PREANN_CONF = 0.25
 MATCH_IOU = 0.5
 
@@ -28,17 +30,6 @@ def load_split(coco_path: Path, images_root: Path) -> tuple[dict, dict[int, Path
     coco = json.loads(coco_path.read_text(encoding="utf-8"))
     paths = {im["id"]: images_root / im["file_name"] for im in coco["images"]}
     return coco, paths
-
-
-def predict(model: YOLO, paths: list[Path], imgsz: int, conf: float = 0.05) -> list[np.ndarray]:
-    out = []
-    for i in range(0, len(paths), 16):
-        for r in model.predict([str(p) for p in paths[i:i + 16]], conf=conf, iou=0.6,
-                               max_det=300, imgsz=imgsz, verbose=False):
-            xyxy = r.boxes.xyxy.cpu().numpy()
-            c = r.boxes.conf.cpu().numpy()[:, None]
-            out.append(np.hstack([xyxy, c]) if len(c) else np.zeros((0, 5)))
-    return out
 
 
 def preann_stats(pred: np.ndarray, truth_xywh: np.ndarray) -> dict:
@@ -56,6 +47,51 @@ def preann_stats(pred: np.ndarray, truth_xywh: np.ndarray) -> dict:
         iou[:, j] = -1
     return {"n_pred": int(len(pw)), "n_pred_correct": tp,
             "n_pred_spurious": int(len(pw) - tp), "n_missed_by_pred": int(len(truth_xywh) - tp)}
+
+
+def apply_preset(a, name: str) -> str:
+    """Переносить параметри пресету в аргументи; повертає стратегію."""
+    p = PRESETS[name]
+    for key in ("epochs", "imgsz", "candidates", "hybrid_factor"):
+        if key in p:
+            setattr(a, key, p[key])
+    return p["strategy"]
+
+
+def _read_jsonl(path: Path) -> list[dict]:
+    """Рядки JSONL; обірваний останній рядок (процес зупинили під час запису) пропускається."""
+    out = []
+    if path.exists():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError:
+                break
+    return out
+
+
+def _write_jsonl(path: Path, rows: list[dict]) -> None:
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+
+def resume_state(a, oracle_log: Path, rounds_log: Path, preann_log: Path):
+    """Стан перерваного прогону: "done", (розмічені id, раунд для продовження) або None (з нуля).
+    Журнали обрізаються до останнього завершеного раунду."""
+    rows = _read_jsonl(rounds_log)
+    done = [r for r in rows if isinstance(r.get("round"), int)]
+    if not done:
+        return None
+    last = done[-1]["round"]
+    if last >= a.rounds:
+        return "done"
+    n_lab = a.n0 + a.batch_size * (last + 1)     # після відбору в раунді last
+    oracle = _read_jsonl(oracle_log)
+    if len(oracle) < n_lab:
+        return None
+    _write_jsonl(oracle_log, oracle[:n_lab])
+    _write_jsonl(rounds_log, [r for r in rows if r.get("round") == "init"] + done)
+    _write_jsonl(preann_log, [r for r in _read_jsonl(preann_log) if r["round"] <= last + 1])
+    return [r["image_id"] for r in oracle[:n_lab]], last + 1
 
 
 def run(strategy: str, seed: int, a) -> None:
@@ -80,12 +116,25 @@ def run(strategy: str, seed: int, a) -> None:
     log_dir = ROOT / "logs/al"
     oracle_log = log_dir / f"oracle_{tag}.jsonl"
     rounds_log = log_dir / f"rounds_{tag}.jsonl"
-    for f in (oracle_log, rounds_log):
-        if f.exists():
-            f.unlink()
-    oracle = Oracle(pool_coco, [], oracle_log, tag)
-    for i in labeled:  # стартовий набір теж розмічає оракул (і теж рахується в бюджеті)
-        oracle.audit(i, f"{strategy}:init")
+    preann_log = log_dir / f"preann_{tag}.jsonl"
+    state = resume_state(a, oracle_log, rounds_log, preann_log) if a.resume else None
+    if state == "done":
+        print(tag, "уже завершено — пропускаю")
+        return
+    start = 0
+    if state:
+        labeled, start = state
+        unlabeled = [i for i in pool_ids if i not in set(labeled)]
+        oracle = Oracle(pool_coco, [], oracle_log, tag)
+        oracle.n_queries = len(labeled)
+        print(tag, f"продовжую з раунду {start}, розмічено {len(labeled)}")
+    else:
+        for f in (oracle_log, rounds_log, preann_log):
+            if f.exists():
+                f.unlink()
+        oracle = Oracle(pool_coco, [], oracle_log, tag)
+        for i in labeled:  # стартовий набір теж розмічає оракул (і теж рахується в бюджеті)
+            oracle.audit(i, f"{strategy}:init")
 
     (work / "test.txt").write_text("\n".join(str(test_paths[i]) for i in sorted(test_paths)))
     with mlflow.start_run(run_name=tag):
@@ -93,13 +142,15 @@ def run(strategy: str, seed: int, a) -> None:
                            "batch_size": a.batch_size, "rounds": a.rounds, "epochs": a.epochs,
                            "init_weights": str(a.init_weights), "pool": str(a.pool_json),
                            "test": str(a.test_json), "pool_size": len(pool_ids),
+                           "preset": a.preset, "candidates": a.candidates,
+                           "hybrid_factor": a.hybrid_factor,
                            "git_commit": tracking.git_commit(), "tag": a.tag})
-        if a.eval_init:
+        if a.eval_init and not state:
             init_yaml = work / "data_init.yaml"
             init_yaml.write_text(yaml.safe_dump({"path": str(work), "train": str(work / "test.txt"),
                                                  "val": str(work / "test.txt"), "names": {0: "person"}}))
             m0 = YOLO(str(a.init_weights)).val(data=str(init_yaml), split="val", imgsz=a.imgsz,
-                                               batch=a.train_batch, max_det=300, plots=False,
+                                               batch=a.train_batch, max_det=300, plots=False, workers=a.workers,
                                                verbose=False, project=str(work / "runs"),
                                                name="init_val", exist_ok=True)
             init_metrics = {"init_test_precision": float(m0.box.mp), "init_test_recall": float(m0.box.mr),
@@ -108,7 +159,7 @@ def run(strategy: str, seed: int, a) -> None:
             with open(rounds_log, "a", encoding="utf-8") as f:
                 f.write(json.dumps({"round": "init", **init_metrics}) + "\n")
             print(tag, init_metrics)
-        for r in range(a.rounds + 1):
+        for r in range(start, a.rounds + 1):
             t0 = time.time()
             (work / f"train_r{r}.txt").write_text("\n".join(str(pool_paths[i]) for i in sorted(labeled)))
             data_yaml = work / f"data_r{r}.yaml"
@@ -116,43 +167,30 @@ def run(strategy: str, seed: int, a) -> None:
                 "path": str(work), "train": str(work / f"train_r{r}.txt"),
                 "val": str(work / "test.txt"), "names": {0: "person"}}))
             model = YOLO(str(a.init_weights))
-            model.train(data=str(data_yaml), epochs=a.epochs, imgsz=a.imgsz, batch=a.train_batch,
-                        workers=2, seed=seed, deterministic=True, val=False, plots=False,
-                        verbose=False, project=str(work / "runs"), name=f"r{r}", exist_ok=True)
+            with ResourceMonitor() as train_mon:
+                model.train(data=str(data_yaml), epochs=a.epochs, imgsz=a.imgsz, batch=a.train_batch,
+                            workers=a.workers, seed=seed, deterministic=True, val=False, plots=False,
+                            verbose=False, project=str(work / "runs"), name=f"r{r}", exist_ok=True)
             det = YOLO(Path(model.trainer.save_dir) / "weights" / "last.pt")
-            m = det.val(data=str(data_yaml), split="val", imgsz=a.imgsz, batch=a.train_batch,
+            m = det.val(data=str(data_yaml), split="val", imgsz=a.imgsz, batch=a.train_batch, workers=a.workers,
                         max_det=300, plots=False, verbose=False,
                         project=str(work / "runs"), name=f"r{r}_val", exist_ok=True)
             metrics = {"test_precision": float(m.box.mp), "test_recall": float(m.box.mr),
                        "test_mAP50": float(m.box.map50), "test_mAP50_95": float(m.box.map),
                        "n_labeled": len(labeled), "n_queries": oracle.n_queries}
-            rec = {"round": r, **metrics, "train_eval_s": time.time() - t0}
+            rec = {"round": r, **metrics, "train_eval_s": time.time() - t0,
+                   **{f"train_{k}": v for k, v in train_mon.stats.items()}}
 
             if r < a.rounds and unlabeled:
-                k = min(a.batch_size, len(unlabeled))
-                if strategy == "uncertainty":
-                    preds = predict(det, [pool_paths[i] for i in unlabeled], a.imgsz)
-                    pred_by_id = dict(zip(unlabeled, preds))
-                    unc = uncertainty_scores(pred_by_id)
-                    chosen = sorted(unlabeled, key=lambda i: -unc[i])[:k]
-                    chosen_set = set(chosen)
-                    rest = [unc[i] for i in unlabeled if i not in chosen_set]
-                    rec.update({"selected_unc_mean": float(np.mean([unc[i] for i in chosen])),
-                                "unselected_unc_mean": float(np.mean(rest)) if rest else None,
-                                "selected_unc_min": float(min(unc[i] for i in chosen)),
-                                "unselected_unc_max": float(max(rest)) if rest else None})
-                elif strategy == "random":
-                    chosen = sel_rng.sample(unlabeled, k)
-                    chosen_set = set(chosen)
-                    pred_by_id = dict(zip(chosen, predict(det, [pool_paths[i] for i in chosen], a.imgsz)))
-                    unc = uncertainty_scores(pred_by_id)
-                    rec.update({"selected_unc_mean": float(np.mean([unc[i] for i in chosen]))})
-                else:
-                    raise ValueError(strategy)
+                sel = select(strategy, det, unlabeled, labeled, pool_paths, a.batch_size, a.imgsz,
+                             rng=sel_rng, hybrid_factor=a.hybrid_factor, candidates=a.candidates)
+                chosen, chosen_set, unc, pred_by_id = sel.chosen, set(sel.chosen), sel.unc, sel.preds
+                rec.update({"selected_unc_mean": float(np.mean([unc[i] for i in chosen])),
+                            **{k: v for k, v in sel.info.items() if k != "strategy"}})
                 for i in chosen:
                     oracle.audit(i, strategy, unc[i])
                     st = preann_stats(pred_by_id[i], truth_by_img.get(i, np.zeros((0, 4))))
-                    with open(oracle_log.with_name(f"preann_{tag}.jsonl"), "a", encoding="utf-8") as f:
+                    with open(preann_log, "a", encoding="utf-8") as f:
                         f.write(json.dumps({"round": r + 1, "image_id": i, "uncertainty": unc[i],
                                             "n_true": int(len(truth_by_img.get(i, []))), **st}) + "\n")
                 labeled = labeled + chosen
@@ -170,7 +208,16 @@ def run(strategy: str, seed: int, a) -> None:
 def main() -> None:
     c2a = ROOT / "data/processed/c2a"
     ap = argparse.ArgumentParser()
-    ap.add_argument("--strategy", nargs="+", default=["random", "uncertainty"])
+    ap.add_argument("--strategy", nargs="+", default=["random", "uncertainty"], choices=STRATEGIES)
+    ap.add_argument("--preset", choices=list(PRESETS), default=None,
+                    help="готовий режим (configs/al_presets.yaml): задає стратегію і параметри навчання")
+    ap.add_argument("--candidates", type=int, default=0,
+                    help="оцінювати лише випадкову підвибірку пулу такого розміру (0 — увесь)")
+    ap.add_argument("--hybrid-factor", type=int, default=3)
+    ap.add_argument("--resume", action="store_true",
+                    help="продовжити перерваний прогін з останнього завершеного раунду")
+    ap.add_argument("--workers", type=int, default=2,
+                    help="процеси завантаження даних; 0 — без них (якщо Windows бракує файлу підкачки)")
     ap.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     ap.add_argument("--pool-json", type=Path, default=c2a / "train.json")
     ap.add_argument("--pool-images", type=Path, default=c2a / "images")
@@ -189,6 +236,8 @@ def main() -> None:
     ap.add_argument("--tag", default="c2a")
     ap.add_argument("--experiment", default="al_loop")
     a = ap.parse_args()
+    if a.preset:
+        a.strategy = [apply_preset(a, a.preset)]
     tracking.setup(a.experiment)
     for seed in a.seeds:
         for s in a.strategy:
