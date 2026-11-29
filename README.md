@@ -62,6 +62,14 @@ API: `/init`, `/rounds/select`, `/sync`, `/train`, `/metrics`, `/export`. Док
 
 В оркестраторі він увімкнений за замовчуванням (`POST /rounds/select`, поле `external`).
 
+Поза й видимість на SARD (еталонна підвибірка, розмітка в Label Studio):
+
+```powershell
+.venv\Scripts\python src\sard_attributes.py create
+.venv\Scripts\python src\sard_attributes.py push --project <id> --n 80
+.venv\Scripts\python src\sard_attributes.py pull --project <id>
+```
+
 Демо — http://127.0.0.1:7860.
 
 ## Структура
@@ -85,6 +93,9 @@ API: `/init`, `/rounds/select`, `/sync`, `/train`, `/metrics`, `/export`. Док
   - модель лише на C2A: до людини 77% помилок замість 57%, повз людину 17 замість 32, автоприйняття 10–11%;
   - модель після АМН: до людини 87% замість 85%, повз людину 10 замість 11, автоприйняття 44–50% замість 54–59%,
     економія часу 34% замість 40%.
+- Поза й видимість на SARD: еталонна підвибірка 80 тайлів / 118 людей, розмічена вручну в Label Studio
+  (`src/sard_attributes.py`). Пози: стоїть 40, лежить 26, йде 16, сидить 8, нахилена 7, на колінах 4,
+  невизначено 17; видимість: повна 83, часткова 22, частково засипана 4, невизначено 9.
 - Драбина базових рішень на тесті SARD (recall): правило без ML 0, YOLO11n COCO 0.25, після C2A 0.13, після АМН на SARD 0.65.
 - SAHI (нарізка 320/256): на C2A recall 0.58 → 0.68–0.69 (дрібні люди), на SARD без приросту, precision падає.
 - Кілька анотаторів (3 симульовані: careful / average / sloppy, 3 сіди, без GPU):

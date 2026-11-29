@@ -89,7 +89,7 @@ def cmd_pull(a) -> None:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     (LOG_DIR / f"project{a.project}_pose_visibility_export.json").write_text(
         json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    labels: dict[int, dict] = {}   # ann_id -> {pose, visibility}
+    labels: dict[tuple[str, int], dict] = {}   # (split, ann_id) -> {pose, visibility}
     rows = []
     for t in data:
         if not t.get("annotations"):
@@ -100,22 +100,22 @@ def cmd_pull(a) -> None:
                 continue
             v = r["value"]["choices"][0]
             v = (POSE_UA if r["from_name"] == "pose" else VIS_UA).get(v, v)
-            labels.setdefault(int(r["id"][1:]), {})[r["from_name"]] = v
+            labels.setdefault((t["data"]["split"], int(r["id"][1:])), {})[r["from_name"]] = v
         rows.append({"task": t["id"], "image_id": t["data"]["image_id"], "split": t["data"]["split"],
                      "lead_time_s": ann.get("lead_time"), "annotator": ann.get("completed_by")})
     n_set = Counter()
     for split in SPLITS:
         coco = load(split)
         for x in coco["annotations"]:
-            if x["id"] in labels:
+            if (split, x["id"]) in labels:  # id анотацій повторюються між pool і test
                 at = x.setdefault("attributes", {})
-                for k, v in labels[x["id"]].items():
+                for k, v in labels[(split, x["id"])].items():
                     at[k] = v
                     at[f"{k}_provenance"] = "annotator"
                     n_set[k] += 1
         (SARD / f"{split}.json").write_text(json.dumps(coco, ensure_ascii=False), encoding="utf-8")
     tab = ROOT / "reports/tables"
-    df = pd.DataFrame([{"ann_id": k, **v} for k, v in labels.items()])
+    df = pd.DataFrame([{"split": k[0], "ann_id": k[1], **v} for k, v in labels.items()])
     dist = pd.concat([df["pose"].value_counts().rename_axis("value").reset_index().assign(attribute="pose")
                       if "pose" in df else pd.DataFrame(),
                       df["visibility"].value_counts().rename_axis("value").reset_index().assign(attribute="visibility")
