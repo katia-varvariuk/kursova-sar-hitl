@@ -19,8 +19,9 @@ from ultralytics import YOLO
 
 import tracking
 from exp_sahi import evaluate
+from al_labels import MODES, Labeler
 from oracle import Oracle, iou_xywh
-from strategies import STRATEGIES, ResourceMonitor, select
+from strategies import STRATEGIES, ResourceMonitor, predict, select
 
 ROOT = Path(__file__).resolve().parents[1]
 PRESETS = yaml.safe_load((ROOT / "configs/al_presets.yaml").read_text(encoding="utf-8"))["presets"]
@@ -165,6 +166,15 @@ def run(strategy: str, seed: int, a) -> None:
         for i in labeled:  # стартовий набір теж розмічає оракул (і теж рахується в бюджеті)
             oracle.audit(i, f"{strategy}:init")
 
+    labeler = None
+    if a.labels != "oracle":                      # розмітка від симульованих анотаторів
+        labeler = Labeler(a.labels, pool_coco, seed, work, pool_paths)
+        todo = [i for i in labeled if i not in labeler.labels]
+        if todo:
+            init_det = YOLO(str(a.init_weights))
+            labeler.label(todo, dict(zip(todo, predict(init_det, [pool_paths[i] for i in todo], a.imgsz, 0.05))))
+    train_path = (lambda i: labeler.path(i)) if labeler else (lambda i: pool_paths[i])
+
     (work / "test.txt").write_text("\n".join(str(test_paths[i]) for i in sorted(test_paths)))
     with mlflow.start_run(run_name=tag):
         mlflow.log_params({"strategy": strategy, "seed": seed, "n0": a.n0,
@@ -174,7 +184,7 @@ def run(strategy: str, seed: int, a) -> None:
                            "preset": a.preset, "candidates": a.candidates,
                            "hybrid_factor": a.hybrid_factor, "nbs": a.nbs, "iters": a.iters,
                            "close_mosaic_frac": a.close_mosaic_frac, "frame_gap": a.frame_gap,
-                           "git_commit": tracking.git_commit(), "tag": a.tag})
+                           "labels": a.labels, "git_commit": tracking.git_commit(), "tag": a.tag})
         if a.eval_init and not state:
             init_yaml = work / "data_init.yaml"
             init_yaml.write_text(yaml.safe_dump({"path": str(work), "train": str(work / "test.txt"),
@@ -191,7 +201,7 @@ def run(strategy: str, seed: int, a) -> None:
             print(tag, init_metrics)
         for r in range(start, a.rounds + 1):
             t0 = time.time()
-            (work / f"train_r{r}.txt").write_text("\n".join(str(pool_paths[i]) for i in sorted(labeled)))
+            (work / f"train_r{r}.txt").write_text("\n".join(str(train_path(i)) for i in sorted(labeled)))
             data_yaml = work / f"data_r{r}.yaml"
             data_yaml.write_text(yaml.safe_dump({
                 "path": str(work), "train": str(work / f"train_r{r}.txt"),
@@ -214,6 +224,8 @@ def run(strategy: str, seed: int, a) -> None:
                 metrics.update(eval_fixed(det, test_coco, a.test_json, test_paths, a.imgsz))
             rec = {"round": r, **metrics, "train_eval_s": time.time() - t0,
                    **{f"train_{k}": v for k, v in train_mon.stats.items()}}
+            if labeler:
+                rec.update(labeler.stats(labeled))
 
             if r < a.rounds and unlabeled:
                 sel = select(strategy, det, unlabeled, labeled, pool_paths, a.batch_size, a.imgsz,
@@ -228,6 +240,8 @@ def run(strategy: str, seed: int, a) -> None:
                     with open(preann_log, "a", encoding="utf-8") as f:
                         f.write(json.dumps({"round": r + 1, "image_id": i, "uncertainty": unc[i],
                                             "n_true": int(len(truth_by_img.get(i, []))), **st}) + "\n")
+                if labeler:
+                    labeler.label(chosen, pred_by_id)
                 labeled = labeled + chosen
                 unlabeled = [i for i in unlabeled if i not in chosen_set]
 
@@ -278,6 +292,8 @@ def main() -> None:
     ap.add_argument("--pool-limit", type=int, default=0)
     ap.add_argument("--eval-init", action="store_true",
                     help="оцінити стартові ваги на тесті до будь-якого донавчання")
+    ap.add_argument("--labels", choices=MODES, default="oracle",
+                    help="хто розмічає: оракул або симульовані анотатори (src/al_labels.py)")
     ap.add_argument("--tag", default="c2a")
     ap.add_argument("--experiment", default="al_loop")
     a = ap.parse_args()
