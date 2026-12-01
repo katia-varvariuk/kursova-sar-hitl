@@ -17,14 +17,14 @@ $progress = "$logs\progress.txt"
 function Log($m) { ("[{0:HH:mm:ss}] {1}" -f (Get-Date), $m) | Tee-Object -FilePath $progress -Append }
 $sard = "data\processed\sard"
 
-function Run-AL($tag, $s, $seed, $weights, $pool, $test, $rounds) {
+function Run-AL($tag, $s, $seed, $weights, $pool, $test, $rounds, $labels = "oracle") {
     $run = "${tag}_${s}_seed$seed"
     Log "START $run"
     & $py src\al_loop.py --strategy $s --seeds $seed --tag $tag --experiment $Name `
         --pool-json "$sard\$pool" --pool-images "$sard\images" `
         --test-json "$sard\$test" --test-images "$sard\images" --rounds $rounds `
         --init-weights $weights --nbs $Nbs --iters $Iters --close-mosaic-frac $CloseMosaicFrac `
-        --frame-gap $FrameGap --eval-fixed --resume --workers 2 *> "$logs\$run.log"
+        --frame-gap $FrameGap --eval-fixed --resume --workers 2 --labels $labels *> "$logs\$run.log"
     Log "END $run exit=$LASTEXITCODE"
 }
 
@@ -57,11 +57,22 @@ foreach ($seed in 0, 1, 2) {
 $w = (Get-Content "data\work\start_choice.txt")[1]
 Log "CHOSEN $w"
 
-# 4) фінал за пріоритетом: що встигне до дедлайну
+# 4) фінал на ноуті: random/uncertainty сіди 0-3 (інші стратегії і сіди 4+ — на Kaggle)
 $plan = @()
 foreach ($seed in 0, 1, 2, 3) { $plan += , @("random", $seed); $plan += , @("uncertainty", $seed) }
-foreach ($s in "entropy_sum", "coreset", "badge", "hybrid", "tta") { $plan += , @($s, 0) }
-foreach ($seed in 4) { $plan += , @("random", $seed); $plan += , @("uncertainty", $seed) }
-foreach ($s in "entropy_sum", "coreset", "badge", "hybrid", "tta") { $plan += , @($s, 1) }
+Run-AL "fin" "random" 2 $w "pool_al.json" "test.json" 6
+
+# 5) анотатори в циклі: random, старт C, 3 раунди; оракул = fin_random тих самих сідів
+foreach ($seed in 0, 1) {
+    foreach ($lab in "single", "majority", "ds_expert") { Run-AL "ann_$lab" "random" $seed $w "pool_al.json" "test.json" 2 $lab }
+}
+# 6) інші стратегії, сід 0: спершу 3 раунди (Kaggle не стартував)
+$others = "entropy_sum", "coreset", "badge", "hybrid", "tta"
+foreach ($s in $others) { Run-AL "fin" $s 0 $w "pool_al.json" "test.json" 2 }
+# 7) другий сід для двох найкращих за ALC, 3 раунди
+foreach ($s in "tta", "entropy_sum") { Run-AL "fin" $s 1 $w "pool_al.json" "test.json" 2 }
+# дорахувати r/u 0-3 (готові пропускаються)
 foreach ($p in $plan) { Run-AL "fin" $p[0] $p[1] $w "pool_al.json" "test.json" 6 }
+# якщо лишився час — інші стратегії до 6 раундів (продовження з --resume)
+foreach ($s in $others) { Run-AL "fin" $s 0 $w "pool_al.json" "test.json" 6 }
 Log "ALL DONE"
