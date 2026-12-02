@@ -20,8 +20,9 @@ LADDER = [
     ("0", "Dummy: жодної рамки", None),
     ("0'", "Правило без ML: колірна аномалія відносно фону", "rule"),
     ("1", "YOLO11n COCO, без донавчання", ROOT / "yolo11n.pt"),
-    ("2", "YOLO11n, навчена на C2A", ROOT / "runs/baseline_c2a/yolo11n_e30/weights/best.pt"),
-    ("3", "YOLO11n, C2A + АМН на SARD (умова А, seed 0)", ROOT / "models/yolo11n_sard.pt"),
+    ("2", "YOLO11n, навчена на C2A (старт B)", ROOT / "runs/baseline_c2a/yolo11n_e30/weights/best.pt"),
+    ("2'", "YOLO11n, C2A зі збільшеними людьми (старт C)", ROOT / "models/yolo11n_c2a_scaled.pt"),
+    ("3", "YOLO11n, старт C + АМН на SARD (random, 350 тайлів, сід 0)", ROOT / "models/yolo11n_sard.pt"),
 ]
 
 
@@ -111,11 +112,6 @@ def main() -> None:
                      "recall": m["recall"], "recall_ci95": m["recall_ci95"], "precision": m["precision"],
                      "precision_ci95": m["precision_ci95"], "sec_per_image": sec})
         print(step, name, {k: rows[-1][k] for k in ("AP50", "recall", "recall_ci95", "precision")}, flush=True)
-    q2 = pd.read_csv(ROOT / "reports/tables/q2_summary.csv").set_index("condition")
-    for cond, label in (("A", "умова А, середнє 5 сідів, recall з ultralytics val"), ("C", "умова В, середнє 5 сідів, recall з ultralytics val")):
-        rows.append({"step": "3*", "model": f"YOLO11n, C2A + АМН на SARD ({label})",
-                     "AP50": q2.loc[cond, "mAP50_final_mean"], "recall": q2.loc[cond, "test_recall_final_mean"],
-                     "recall_ci95": q2.loc[cond, "test_recall_final_ci95"]})
     out = ROOT / "reports/tables/baseline_ladder.csv"
     pd.DataFrame(rows).to_csv(out, index=False)
     print(out)

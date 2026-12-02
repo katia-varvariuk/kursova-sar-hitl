@@ -15,7 +15,7 @@ from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
 WEIGHTS = ROOT / "models/yolo11n_sard.pt"
-MODEL_VERSION = "yolo11n_sard_al_random_seed0_r6"
+MODEL_VERSION = "yolo11n_sard_fin_random_seed0_r6"
 CONF_MIN, CONF_ACCEPT, IOU_NMS = 0.05, 0.3, 0.6  # пороги з експерименту маршрутизації
 
 
