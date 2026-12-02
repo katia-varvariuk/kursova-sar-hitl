@@ -4,7 +4,7 @@
 для датасетів C2A і SARD: гармонізація, цикл АМН, маршрутизація рамок, верифікація в Label Studio,
 трекінг у MLflow.
 
-Стек: Python 3.11, Ultralytics YOLO11, Cleanlab, FiftyOne, MLflow, Label Studio, FastAPI, Docker Compose.
+Стек: Python 3.11, Ultralytics YOLO11, Cleanlab, FiftyOne, MLflow, Label Studio, FastAPI, Gradio, Docker Compose.
 
 ## Встановлення
 
